@@ -586,102 +586,169 @@ class CyberwallMySQL
 
 			return _errCode;
 		}
-
-
+		
 		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 		// Проверяет есть ли у cardId право открывать замок lockId
 		// Возвращает код ошибки вызова процедуры, право доступа возвращается в accessGranted
 		Error checkLockAccess(uint32_t lockId, uint64_t cardId, bool& accessGranted) {
 
-			ESP32_MySQL_Query _mysqlQueryMem(&connection);    	        	// Создать экземпляр query
-			Error _errCode = Error::NO_ERROR;   							// Инициализация возвращаемого кода ошибки функции
-			accessGranted = false;
+			ESP32_MySQL_Query _mysqlQueryMem(&connection);             // Создать экземпляр query
+			Error _errCode = Error::INCORRECT_DATA;                    // Инициализация возвращаемого кода ошибки функции
+			accessGranted = false;                                     // По умолчанию доступ запрещен
+			bool _accessGranted = false;                               // Временное значение, до успешного завершения ответа
 
 			// Составить запрос
 			String _request = String("CALL ") + DB_CONFIG.DB_NAME + ".checkLockAccess(" + lockId + ", " + cardId + ");";
 
 			// Вывод запроса в Serial
-			ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: отправка запроса: ",_request);
+			ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: отправка запроса: ", _request);
 
 			// Выполнить запрос
-			if ( _mysqlQueryMem.execute(_request.c_str()) ) {
-				// Успешное выполнение запроса
-				// Получить столбцы и первую строку ответа БД
-				column_names *_cols = _mysqlQueryMem.get_columns();
-				row_values *_rows = _mysqlQueryMem.get_next_row();
-				if (_rows != nullptr) {
-					// Данные есть
-					if (_cols->num_fields == 2 &&
-						_cols != nullptr &&
-						_rows->values[0] != nullptr &&
-						_rows->values[1] != nullptr) {
-							// В ответе от БД содержится 2 столбца
-							// Получить значения
+			if (_mysqlQueryMem.execute(_request.c_str(), QUERY_TIMEOUT_FAST)) {
+				// Получен заголовок ответа
+				// Прочитать колонки
+				column_names* _cols = _mysqlQueryMem.get_columns();
+
+				if (_cols != nullptr && _cols->num_fields == 2) {
+					// В ответе от БД содержится 2 столбца
+					// Прочитать первую строку ответа
+					row_values* _rows = _mysqlQueryMem.get_next_row();
+
+					if (_rows != nullptr) {
+						// Данные есть
+						// Проверить наличие обоих значений
+						if (_rows->values[0] != nullptr && _rows->values[1] != nullptr) {
+							// Оба значения присутствуют
 							char* _strAccessGranted = _rows->values[0];
 							char* _strErrCodeFromMySql = _rows->values[1];
+
 							// Проверить accessGranted
-							if (strcmp(_strAccessGranted, "0") == 0 || 
-								strcmp(_strAccessGranted, "1") == 0 ) {
+							if (
+								strcmp(_strAccessGranted, "0") == 0 ||
+								strcmp(_strAccessGranted, "1") == 0
+							) {
 								// Значение accessGranted допустимое - 0 или 1
-								// Проверка _errCode
-								char* _endPtr;
-								long _errCodeFromMySql = strtol(_strErrCodeFromMySql, &_endPtr, 10);    // Конвертация в long, в endPtr попадает место где остановился
-								if (*_endPtr != '\0' || _endPtr == _strErrCodeFromMySql) {
-									// Значение не является числом или пустое
-									ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: процедура выполнена успешно, но вернула в errCode не цифровое значение: ", _strErrCodeFromMySql);
-									_errCode = Error::INCORRECT_DATA;
-								}
-								else {
-									// Значение является числом
-									_errCode = (Error)_errCodeFromMySql;
-									if (_errCode != Error::NO_ERROR) {
-										// Если errCode не 0 принудительно установить accessGranted = false
-										accessGranted = false;
+								// Проверить код ошибки процедуры
+								if (_strErrCodeFromMySql[0] >= '0' && _strErrCodeFromMySql[0] <= '9') {
+									// Значение кода ошибки начинается с цифры
+									errno = 0;
+									char* _endPtr = nullptr;
+									uint64_t _parsed = strtoull(_strErrCodeFromMySql, &_endPtr, 10);
+
+									if (
+										errno == 0 &&
+										_endPtr != _strErrCodeFromMySql &&
+										*_endPtr == '\0'
+									) {
+										// Получено корректное целое неотрицательное число
+										// Проверить что код ошибки предусмотрен для процедуры
+										if (
+											_parsed == static_cast<uint8_t>(Error::NO_ERROR) ||
+											_parsed == static_cast<uint8_t>(Error::USER_NOT_FOUND) ||
+											_parsed == static_cast<uint8_t>(Error::LOCK_NOT_FOUND)
+										) {
+											// Получен допустимый код результата процедуры
+											_errCode = static_cast<Error>(static_cast<uint8_t>(_parsed));
+
+											if (_errCode == Error::NO_ERROR) {
+												// Процедура выполнена успешно
+												// Сохранить полученное право доступа во временную переменную
+												_accessGranted = (strcmp(_strAccessGranted, "1") == 0);
+												ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: получено значение accessGranted: ",	_accessGranted);
+											}
+											else {
+												// Процедура вернула код ошибки
+												// При любом коде ошибки доступ должен быть запрещен
+												_accessGranted = false;
+												ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: процедура вернула код ошибки: ", static_cast<uint8_t>(_errCode));
+											}
+										}
+										else {
+											// Код является числом, но не предусмотрен для процедуры
+											ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: БД вернула неизвестный код ошибки процедуры: ",	_strErrCodeFromMySql);
+											_errCode = Error::INCORRECT_DATA;
+										}
 									}
 									else {
-										accessGranted = (strcmp(_strAccessGranted, "1") == 0);
+										// Значение кода ошибки не является корректным числом
+										ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: БД вернула некорректное значение errCode: ", _strErrCodeFromMySql);
+										_errCode = Error::INCORRECT_DATA;
 									}
-									PRINTL2("mysqlCheckLockAccess: процедура выполнена успешно, accessGranted: ", accessGranted);
+								}
+								else {
+									// Значение кода ошибки начинается не с цифры
+									ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: БД вернула нечисловое значение errCode: ", _strErrCodeFromMySql);
+									_errCode = Error::INCORRECT_DATA;
 								}
 							}
 							else {
-								PRINTL2("mysqlCheckLockAccess: процедура выполнена успешно, но вернула в accessGranted недопустимое значение: ", _strAccessGranted);
+								// Значение accessGranted не является 0 или 1
+								ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: БД вернула недопустимое значение accessGranted: ", _strAccessGranted);
 								_errCode = Error::INCORRECT_DATA;
 							}
+						}
+						else {
+							// Одно или оба значения отсутствуют
+							if (_rows->values[0] == nullptr) {
+								ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: БД вернула NULL вместо accessGranted.");
+							}
+							if (_rows->values[1] == nullptr) {
+								ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: БД вернула NULL вместо errCode.");
+							}
+							_errCode = Error::INCORRECT_DATA;
+						}
 
+						// Проверить что пришла ровно одна строка
+						if (_mysqlQueryMem.get_next_row() != nullptr) {
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: получены лишние строки, проверь код процедуры, БД, уникальность card_id и lock_id!");
+							_errCode = Error::INCORRECT_DATA;
+						}
 					}
 					else {
-						PRINTL("mysqlCheckLockAccess: в ответ на запрос пришло неверное количество столбцов, либо одно или оба значения отсутствуют.");
-						_errCode = Error::INCORRECT_DATA;
-					}
-					// Дочитать полученные данные до конца чтобы данные не остались в буфере и не вышли в начале следующего запроса
-					uint32_t _dataCounter = 0;
-					while (_mysqlQueryMem.get_next_row() != NULL) {
-						// Вызывать get_next_row пока она не вернет NULL 
-						_dataCounter++;
-					}
-					if (_dataCounter > 0) {
-						ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id и lock_id!");
-						_errCode = Error::INCORRECT_DATA;
-						accessGranted = false;
+						// Строки не пришли либо произошла ошибка чтения
+						if (_mysqlQueryMem.has_error()) {
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: ошибка чтения строки ответа MySQL.");
+							_errCode = Error::QUERY_ERROR;
+						}
+						else {
+							// Процедура не вернула ни одной строки
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: процедура не вернула ни одной строки с результатом проверки доступа.");
+							_errCode = Error::INCORRECT_DATA;
+						}
 					}
 				}
 				else {
-					// Данных нет
-					ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: процедура выполнена успешно, но ничего не вернула.");
-					_errCode = Error::INCORRECT_DATA;
+					// Колонки не пришли или пришло неверное количество
+					if (_mysqlQueryMem.has_error()) {
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: ошибка чтения колонок ответа MySQL.");
+						_errCode = Error::QUERY_ERROR;
+					}
+					else {
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: БД вернула неверное количество колонок, ожидалось две.");
+						_errCode = Error::INCORRECT_DATA;
+					}
 				}
-				// Очистить служебные OK-пакеты после CALL
-				_mysqlQueryMem.clear_ok_packet();
+
+				// Проверка что ответ БД завершился корректно
+				if (!_mysqlQueryMem.finish()) {
+					ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: ошибка завершения ответа MySQL (_mysqlQueryMem.finish).");
+					_accessGranted = false;
+					_errCode = Error::QUERY_ERROR;
+				}
 			}
 			else {
-				// Ошибка при выполнении запроса
-				ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: ошибка выполнения процедуры (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
+				// Ошибка выполнения запроса
+				ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: ошибка запроса к БД: не удалось выполнить запрос к БД или получить корректный ответ, либо БД вернула ошибку в ответ на запрос.");
 				_errCode = Error::QUERY_ERROR;
 			}
 
-			return _errCode;
+			// Передать право доступа только после успешного завершения всей операции
+			if (_errCode == Error::NO_ERROR) {
+				accessGranted = _accessGranted;
+				ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: проверка успешно завершена, accessGranted: ", accessGranted);
+			}
 
+			return _errCode;
 		}
 
 		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
