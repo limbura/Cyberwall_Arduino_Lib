@@ -457,78 +457,136 @@ class CyberwallMySQL
 			return _errCode;
 		}
 
+		
 		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-		// Переводит amount баланса от пользователя с sorceCardId пользователю с receiverCardId
-		// Если sourceLosa = true, влияет на losa, иначе на money. Amount должно быть положительным. Если в результате баланс отправителя должен стать отрицательным, не выполняет перевод
+		// Переводит amount баланса от пользователя с senderCardId пользователю с receiverCardId
+		// Если sourceLosa = true, влияет на losa, иначе на money.
+		// Amount должно быть положительным. Если в результате баланс отправителя должен стать отрицательным, не выполняет перевод
 		Error transferBalance(uint64_t senderCardId, uint64_t receiverCardId, uint32_t amount, bool sourceLosa) {
 
-			ESP32_MySQL_Query _mysqlQueryMem(&connection);    	        	// Создать экземпляр query
-			Error _errCode = Error::NO_ERROR;   							// Инициализация возвращаемого кода ошибки функции
+			ESP32_MySQL_Query _mysqlQueryMem(&connection);		// Создать экземпляр query
+			Error _errCode = Error::INCORRECT_DATA;             // Инициализация возвращаемого кода ошибки функции
 
 			// Составить запрос
 			String _request = String("CALL ") + DB_CONFIG.DB_NAME + ".transferBalanceTerminal(" + senderCardId + ", " + receiverCardId + ", " + amount + ", " + sourceLosa + ");";
 
 			// Вывод запроса в Serial
-			ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: отправка запроса: ",_request);
+			ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: отправка запроса: ", _request);
 
-			// Выполнить запрос
-			if ( _mysqlQueryMem.execute(_request.c_str()) ) {
-				// Успешное выполнение запроса
-				// Проверить возвращаемый процедурой errCode
-				column_names *_cols = _mysqlQueryMem.get_columns();
-				row_values *_rows = _mysqlQueryMem.get_next_row();
-				if (_rows != NULL) {
-					// Данные есть
-					char* _strErrCodeFromMySql = _rows->values[0];
-					// Проверка допустимости значения
-					if (_strErrCodeFromMySql == nullptr || _strErrCodeFromMySql[0] == '\0') {
-						// Значение пустое
-						ESP32_MYSQL_DISPLAY("mysqlTransferBalance: процедура выполнена успешно, но вернула пустое значение.");
-						_errCode = Error::NO_ERROR;
-					}
-					else {
-						// Значение не пустое
-						char* _endPtr;
-						long _errCodeFromMySql = strtol(_strErrCodeFromMySql, &_endPtr, 10);    // Конвертация в uint8, в endPtr попадает место где остановился
-						if (*_endPtr != '\0') {
-							// Значение не является числом
-							ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: процедура выполнена успешно, но вернула не цифровое значение: ",_strErrCodeFromMySql);
-							_errCode = Error::NO_ERROR;
+			// Отправить запрос
+			if (_mysqlQueryMem.execute(_request.c_str(), QUERY_TIMEOUT_SLOW)) {
+				// Получен заголовок ответа
+				// Прочитать колонки
+				column_names* _cols = _mysqlQueryMem.get_columns();
+
+				if (_cols != nullptr && _cols->num_fields == 1) {
+					// Пришла одна колонка, содержащая код результата процедуры
+					// Прочитать первую строку
+					row_values* _rows = _mysqlQueryMem.get_next_row();
+
+					if (_rows != nullptr && _rows->values[0] != nullptr) {
+						// Строка получена, значение кода ошибки не NULL
+						char* _strErrCodeFromMySql = _rows->values[0];
+
+						// Проверить что в нулевой строке допустимое число
+						if (_strErrCodeFromMySql[0] >= '0' && _strErrCodeFromMySql[0] <= '9') {
+							// Нулевая строка начинается с цифры
+							errno = 0;
+							char* _endPtr = nullptr;
+							uint64_t _parsed = strtoull(_strErrCodeFromMySql, &_endPtr, 10);
+
+							if (
+								errno == 0 &&
+								_endPtr != _strErrCodeFromMySql &&
+								*_endPtr == '\0'
+							) {
+								// Получено корректное целое неотрицательное число
+								// Проверить допустимый диапазон кодов процедуры
+								if (_parsed <= static_cast<uint8_t>(Error::RECEIVER_OVERFLOW)) {
+									// Код процедуры допустим: 0, 1, 2, 3 или 4
+									_errCode = static_cast<Error>(static_cast<uint8_t>(_parsed));
+									ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: получен код результата процедуры: ", static_cast<uint8_t>(_errCode));
+								}
+								else {
+									// Код является числом, но не предусмотрен для данной процедуры
+									ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: БД вернула неожиданный код результата процедуры: ", _strErrCodeFromMySql);
+									_errCode = Error::INCORRECT_DATA;
+								}
+							}
+							else {
+								// Значение не является корректным целым числом
+								ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: БД вернула некорректный или нечисловой код результата: ", _strErrCodeFromMySql);
+								_errCode = Error::INCORRECT_DATA;
+							}
 						}
 						else {
-							// Значение является числом
-							PRINTL("mysqlTransferBalance: процедура выполнена успешно.");
-							_errCode = (Error)_errCodeFromMySql;
+							// Значение начинается не с цифры
+							ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: БД вернула нечисловой код результата: ", _strErrCodeFromMySql);
+							_errCode = Error::INCORRECT_DATA;
+						}
+
+						// Проверить что пришла ровно одна строка
+						if (_mysqlQueryMem.get_next_row() != nullptr) {
+							ESP32_MYSQL_DISPLAY("mysqlTransferBalance: получены лишние строки в результате процедуры.");
+							_errCode = Error::INCORRECT_DATA;
 						}
 					}
-					// Дочитать полученные данные до конца чтобы данные не остались в буфере и не вышли в начале следующего запроса
-					uint32_t _dataCounter = 0;
-					while (_mysqlQueryMem.get_next_row() != NULL) {
-						// Вызывать get_next_row пока она не вернет NULL 
-						_dataCounter++;
-					}
-					if (_dataCounter > 0) {
-						ESP32_MYSQL_DISPLAY("mysqlTransferBalance: в ответ на запрос пришло слишком много данных, проверь код процедуры, уникальность card_id!");
-						_errCode = Error::NO_ERROR;
+					else {
+						// Первая строка не пришла или значение NULL
+						if (_mysqlQueryMem.has_error()) {
+							// Ошибка чтения строки результата
+							ESP32_MYSQL_DISPLAY("mysqlTransferBalance: ошибка чтения строки результата процедуры.");
+							_errCode = Error::QUERY_ERROR;
+						}
+						else {
+							// Строка отсутствует либо значение NULL
+							ESP32_MYSQL_DISPLAY("mysqlTransferBalance: процедура не вернула код результата либо вернула NULL.");
+							_errCode = Error::INCORRECT_DATA;
+						}
 					}
 				}
 				else {
-					// Данных нет
-					ESP32_MYSQL_DISPLAY("mysqlTransferBalance: процедура выполнена успешно, но ничего не вернула.");
-					_errCode = Error::NO_ERROR;
+					// Колонки не пришли или их количество отличается от ожидаемого
+					if (_mysqlQueryMem.has_error()) {
+						// Ошибка чтения колонок
+						ESP32_MYSQL_DISPLAY("mysqlTransferBalance: ошибка чтения колонок ответа MySQL.");
+						_errCode = Error::QUERY_ERROR;
+					}
+					else {
+						// Структура ответа отличается от ожидаемой
+						ESP32_MYSQL_DISPLAY("mysqlTransferBalance: БД не вернула колонку с кодом результата либо вернула лишние колонки.");
+						_errCode = Error::INCORRECT_DATA;
+					}
 				}
-				// Очистить служебные OK-пакеты после CALL
-				_mysqlQueryMem.clear_ok_packet();
+
+				// Проверка что ответ БД завершился корректно
+				if (!_mysqlQueryMem.finish()) {
+					ESP32_MYSQL_DISPLAY("mysqlTransferBalance: ошибка завершения ответа MySQL (_mysqlQueryMem.finish). Результат перевода не подтвержден.");
+					_errCode = Error::QUERY_ERROR;
+				}
 			}
 			else {
-				// Ошибка при выполнении запроса
-				ESP32_MYSQL_DISPLAY("mysqlTransferBalance: ошибка выполнения процедуры (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
+				// Ошибка выполнения запроса
+				ESP32_MYSQL_DISPLAY("mysqlTransferBalance: ошибка запроса к БД: не удалось выполнить запрос или получить корректный ответ, либо БД вернула ошибку.");
 				_errCode = Error::QUERY_ERROR;
 			}
 
-			return _errCode;
+			// Финальное решение
+			if (_errCode == Error::NO_ERROR) {
+				ESP32_MYSQL_DISPLAY("mysqlTransferBalance: процедура завершилась успешно, перевод выполнен.");
+			}
+			else {
+				if (_errCode == Error::QUERY_ERROR || _errCode == Error::INCORRECT_DATA) {
+					ESP32_MYSQL_DISPLAY("mysqlTransferBalance: результат выполнения перевода не может быть достоверно определён.");
+				}
+				else {
+					ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: процедура завершилась, операция отклонена с кодом: ",static_cast<uint8_t>(_errCode));
+				}
+			}
 
+			return _errCode;
 		}
+
 
 		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 		// Проверяет есть ли у cardId право открывать замок lockId
