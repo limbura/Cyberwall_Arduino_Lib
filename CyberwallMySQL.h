@@ -36,6 +36,11 @@ class CyberwallMySQL
 			const char* const COL_MONEY;		// Название колонки в БД Деньги
 			const char* const COL_LOSA;			// Название колонки в БД Соц рейтинг
 			const char* const COL_NAME;			// Название колонки в БД Имя пользователя
+
+			// Необязательные поля только для замков
+			const char* const TABLE_LOCKS = nullptr;		// Название таблицы списка замков
+			const char* const COL_OPEN_CMD = nullptr;		// Название колонки команды открытия в таблице замков
+			const char* const COL_LOCK_ID = nullptr;		// Название колонки id замка в таблице замков
 		};
 
 		// Коды ошибок, возвращаемых методами
@@ -264,7 +269,7 @@ class CyberwallMySQL
 						_dataCounter++;
 					}
 					if (_dataCounter > 0) {
-							ESP32_MYSQL_DISPLAY("mysqlGetTime: в ответ на запрос пришло слишком много данных.");
+						ESP32_MYSQL_DISPLAY("mysqlGetTime: в ответ на запрос пришло слишком много данных.");
 					}
 				}
 				else {
@@ -370,7 +375,7 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						}
+					}
 					if (_dataCounter > 0) {
 						ESP32_MYSQL_DISPLAY("mysqlReadBalanceAndName: в ответ на SELECT пришло слишком много данных, проверь код процедуры, БД, уникальность card_id!");
 					}
@@ -439,7 +444,7 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						}
+					}
 					if (_dataCounter > 0) {
 						ESP32_MYSQL_DISPLAY("mysqlTransferBalance: в ответ на запрос пришло слишком много данных, проверь код процедуры, уникальность card_id!");
 						_errCode = Error::NO_ERROR;
@@ -534,7 +539,7 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						}
+					}
 					if (_dataCounter > 0) {
 						ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id и lock_id!");
 						_errCode = Error::INCORRECT_DATA;
@@ -557,6 +562,82 @@ class CyberwallMySQL
 
 			return _errCode;
 
+		}
+
+		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+		// Проверяет активна ли команда открытия у замка с указанным lockId
+		// Возвращает код выполнения запроса и openCmd=true если активна
+		Error checkLockOpenCmd(uint32_t lockId, bool& openCmd) {
+
+			ESP32_MySQL_Query _mysqlQueryMem(&connection);    	        	// Создать экземпляр query
+			Error _errCode = Error::NO_ERROR;   							// Инициализация возвращаемого кода ошибки функции
+			openCmd = false;
+
+			// Составить строку запроса
+			String _request = String("SELECT ") + DB_CONFIG.COL_OPEN_CMD
+						+ " FROM " + DB_CONFIG.DB_NAME + "." + DB_CONFIG.TABLE_LOCKS 
+						+ " WHERE " + DB_CONFIG.COL_LOCK_ID + " = " + lockId + ";";
+
+			// Вывод запроса в Serial
+			ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: отправка запроса: ",_request);
+
+			// Выполнить запрос
+			if (_mysqlQueryMem.execute(_request.c_str())) {
+				// Успешное выполнение запроса
+				// Прочитать в ответе колонки и строки
+				column_names *_cols = _mysqlQueryMem.get_columns();
+				row_values *_rows = _mysqlQueryMem.get_next_row();
+				if (_rows != nullptr) {
+					// Данные есть
+					char* _strOpenCmd = _rows->values[0];		// Первая колонка - open_cmd
+					// Проверка значения open_cmd
+					if (_strOpenCmd == nullptr || _strOpenCmd[0] == '\0') {
+						// Значение open_cmd пустое
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: БД вернула пустое значение open_cmd.");
+						openCmd = false;
+						_errCode = Error::INCORRECT_DATA;
+					}
+					else {
+						// Значение open_cmd не пустое
+						if (
+							(strcmp(_strOpenCmd, "0") != 0) &&
+							(strcmp(_strOpenCmd, "1") != 0)
+						) {
+							// Значение open_cmd не является 0 или 1
+							ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: БД вернула значение open_cmd, отличающееся от 0 или 1: ",_strOpenCmd);
+							_errCode = Error::INCORRECT_DATA;
+						}
+						else {
+							// Значение open_cmd допустимо - является 0 или 1
+							openCmd = (strcmp(_strOpenCmd, "1") == 0);
+							_errCode = Error::NO_ERROR;
+						}
+					}
+					// Дочитать результат SELECT до конца чтобы данные не остались в буфере и не вышли в начале следующего запроса
+					uint32_t _dataCounter = 0;
+					while (_mysqlQueryMem.get_next_row() != NULL) {
+						// Вызывать get_next_row пока она не вернет NULL 
+						_dataCounter++;
+					}
+					if (_dataCounter > 0) {
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: в ответ на SELECT пришло слишком много данных, проверь уникальность lock_id!");
+						_errCode = Error::INCORRECT_DATA;
+						openCmd = false;
+					}
+				}
+				else {
+					// Данных нет
+					ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: в ответе нет значения / SELECT не нашел ни одной строки.");
+					_errCode = Error::LOCK_NOT_FOUND;
+				}
+			}
+			else {
+				// Ошибка при выполнении запроса
+				ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: ошибка выполнения запроса SELECT (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
+				_errCode = Error::QUERY_ERROR;
+			}
+
+			return _errCode;
 		}
 
 };
