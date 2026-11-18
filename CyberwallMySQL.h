@@ -873,6 +873,56 @@ class CyberwallMySQL
 			return _errCode;
 		}
 
+		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+		// Сбрасывает команду открытия замка у замка с указанным lockId
+		// Важно - если замок с таким lockId не найден или по любой другой причине ни одна строка в БД не было изменена, также вернет NO_ERROR
+		Error resetLockOpenCmd(uint32_t lockId) {
+
+			ESP32_MySQL_Query _mysqlQueryMem(&connection);     // Создать экземпляр query
+			Error _errCode = Error::QUERY_ERROR;               // Инициализация возвращаемого кода ошибки функции
+
+			// Составить строку запроса
+			String _request = String("UPDATE ") + DB_CONFIG.DB_NAME + "." + DB_CONFIG.TABLE_LOCKS
+						+ " SET " + DB_CONFIG.COL_OPEN_CMD + " = 0"
+						+ " WHERE " + DB_CONFIG.COL_LOCK_ID + " = " + lockId + ";";
+
+			// Вывод запроса в Serial
+			ESP32_MYSQL_DISPLAY1("mysqlResetLockOpenCmd: отправка запроса: ", _request);
+
+			// Отправить запрос
+			if (_mysqlQueryMem.execute(_request.c_str(), QUERY_TIMEOUT_FAST)) {
+				// Получен ответ от БД
+				// Проверить что ответ БД завершился корректно
+				if (_mysqlQueryMem.finish()) {
+					// Ответ UPDATE успешно завершен
+					// Проверить количество измененных строк
+					int32_t _rowsAffected = _mysqlQueryMem.get_rows_affected();
+
+					if (_rowsAffected == 0 || _rowsAffected == 1) {
+						// Изменена одна строка или изменение не потребовалось
+						ESP32_MYSQL_DISPLAY1("mysqlResetLockOpenCmd: запрос выполнен успешно, изменено строк: ", _rowsAffected);
+						_errCode = Error::NO_ERROR;
+					}
+					else {
+						// Количество измененных строк отличается от допустимого
+						ESP32_MYSQL_DISPLAY1("mysqlResetLockOpenCmd: БД вернула недопустимое количество измененных строк, ВЕРОЯТНО ЭТИ СТРОКИ БЫЛИ ИЗМЕНЕНЫ В БД, проверь уникальность lock_id. Изменено строк: ", _rowsAffected);
+						_errCode = Error::INCORRECT_DATA;
+					}
+				}
+				else {
+					// Ошибка завершения ответа UPDATE
+					ESP32_MYSQL_DISPLAY("mysqlResetLockOpenCmd: ошибка завершения ответа MySQL (_mysqlQueryMem.finish). Результат сброса команды неизвестен.");
+					_errCode = Error::QUERY_ERROR;
+				}
+			}
+			else {
+				// Ошибка выполнения запроса
+				ESP32_MYSQL_DISPLAY("mysqlResetLockOpenCmd: ошибка запроса к БД: не удалось выполнить запрос к БД или получить корректный ответ, либо БД вернула ошибку в ответ на запрос.");
+				_errCode = Error::QUERY_ERROR;
+			}
+
+			return _errCode;
+		}
 
 };
 
