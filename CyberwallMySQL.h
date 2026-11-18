@@ -41,13 +41,16 @@ class CyberwallMySQL
 		// Коды ошибок, возвращаемых методами
 		enum class Error : uint8_t {
 			NO_ERROR				= 0,		// Метод выполнен успешно
-			SENDER_NOT_FOUND		= 1,		// Пользователя (или отправителя платежа) с указанным cardId нет в БД
+			USER_NOT_FOUND			= 1,		// Пользователя (или отправителя платежа) с указанным cardId нет в БД
 			RECEIVER_NOT_FOUND		= 2,		// Пользователя получателя платежа с указанным cardId нет в БД
 			ZERO_DENY				= 3,		// Недостаточно средств. Исполнение приведет к снижению баланса ниже нуля - операция не выполнена
 			RECEIVER_OVERFLOW		= 4,		// Переполнение INT32 в БД. Исполнение приведет к выход значения за пределы переменной - операция не выполнена
 			NOT_CONNECTED			= 5,		// Ошибка при подключении к БД
 			QUERY_ERROR				= 6,    	// Ошибка при выполнении запроса к БД (БД вернула Error в ответ на запрос, подробнее в логах при высоком уровне дебага MySQL библиотеки)
-			INCORRECT_DATA			= 7			// Формат полученных от БД данных отличается от ожидаемого
+			INCORRECT_DATA			= 7,		// Формат полученных от БД данных отличается от ожидаемого
+			LOCK_NOT_FOUND			= 8,		// Замок с таким lockId не найден в БД
+			ACCESS_ALREADY_GRANTED	= 9,		// Указанный пользователь уже имеет право открывать указанный замок
+			ACCESS_ALREADY_REVOKED	= 10		// Указанный пользователь итак не имеет права открывать указанный замок
 		};
 
 	private:
@@ -122,8 +125,8 @@ class CyberwallMySQL
 			case Error::NO_ERROR:
 				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: NO_ERROR: Нет ошибок, успешное выполнение.");
 				break;
-			case Error::SENDER_NOT_FOUND:
-				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: SENDER_NOT_FOUND: Пользователя (или отправителя платежа) с указанным cardId нет в БД.");
+			case Error::USER_NOT_FOUND:
+				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: USER_NOT_FOUND: Пользователя (или отправителя платежа) с указанным cardId нет в БД.");
 				break;
 			case Error::RECEIVER_NOT_FOUND:
 				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: RECEIVER_NOT_FOUND: Пользователя получателя платежа с указанным cardId нет в БД.");
@@ -142,6 +145,15 @@ class CyberwallMySQL
 				break;
 			case Error::INCORRECT_DATA:
 				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: INCORRECT_DATA: Формат полученных от БД данных отличается от ожидаемого.");
+				break;
+			case Error::LOCK_NOT_FOUND:
+				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: LOCK_NOT_FOUND: Замка с указанным lockId нет в БД.");
+				break;
+			case Error::ACCESS_ALREADY_GRANTED:
+				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: ACCESS_ALREADY_GRANTED: Указанный пользователь уже имеет право открывать указанный замок.");
+				break;
+			case Error::ACCESS_ALREADY_REVOKED:
+				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: ACCESS_ALREADY_REVOKED: Указанный пользователь итак не имеет права открывать указанный замок.");
 				break;
 			default:
 				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: Неизвестный код ошибки.");;
@@ -366,7 +378,7 @@ class CyberwallMySQL
 				else {
 					// Данных нет
 					ESP32_MYSQL_DISPLAY("mysqlReadBalanceAndName: в ответе нет значения / SELECT не нашел ни одной строки.");
-					_errCode = Error::SENDER_NOT_FOUND;
+					_errCode = Error::USER_NOT_FOUND;
 				}
 			}
 			else {
@@ -413,7 +425,7 @@ class CyberwallMySQL
 						long _errCodeFromMySql = strtol(_strErrCodeFromMySql, &_endPtr, 10);    // Конвертация в uint8, в endPtr попадает место где остановился
 						if (*_endPtr != '\0') {
 							// Значение не является числом
-							ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: процедура выполнена успешно, но вернула не цифровое значение. ",_strErrCodeFromMySql);
+							ESP32_MYSQL_DISPLAY1("mysqlTransferBalance: процедура выполнена успешно, но вернула не цифровое значение: ",_strErrCodeFromMySql);
 							_errCode = Error::NO_ERROR;
 						}
 						else {
@@ -428,7 +440,7 @@ class CyberwallMySQL
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
 						if (_dataCounter > 1) {
-							ESP32_MYSQL_DISPLAY("mysqlReadBalance: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id!");
+							ESP32_MYSQL_DISPLAY("mysqlTransferBalance: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id!");
 						}
 					}
 				}
@@ -443,6 +455,100 @@ class CyberwallMySQL
 			else {
 				// Ошибка при выполнении запроса
 				ESP32_MYSQL_DISPLAY("mysqlTransferBalance: ошибка выполнения процедуры (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
+				_errCode = Error::QUERY_ERROR;
+			}
+
+			return _errCode;
+
+		}
+
+		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+		// Проверяет есть ли у cardId право открывать замок lockId
+		// Возвращает код ошибки вызова процедуры, право доступа возвращается в accessGranted
+		Error checkLockAccess(uint32_t lockId, uint64_t cardId, bool& accessGranted) {
+
+			ESP32_MySQL_Query _mysqlQueryMem(&connection);    	        	// Создать экземпляр query
+			Error _errCode = Error::NO_ERROR;   							// Инициализация возвращаемого кода ошибки функции
+			accessGranted = false;
+
+			// Составить запрос
+			String _request = String("CALL ") + DB_CONFIG.DB_NAME + ".checkLockAccess(" + lockId + ", " + cardId + ");";
+
+			// Вывод запроса в Serial
+			ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: отправка запроса: ",_request);
+
+			// Выполнить запрос
+			if ( _mysqlQueryMem.execute(_request.c_str()) ) {
+				// Успешное выполнение запроса
+				// Получить столбцы и первую строку ответа БД
+				column_names *_cols = _mysqlQueryMem.get_columns();
+				row_values *_rows = _mysqlQueryMem.get_next_row();
+				if (_rows != nullptr) {
+					// Данные есть
+					if (_cols->num_fields == 2 &&
+						_cols != nullptr &&
+						_rows->values[0] != nullptr &&
+						_rows->values[1] != nullptr) {
+							// В ответе от БД содержится 2 столбца
+							// Получить значения
+							char* _strAccessGranted = _rows->values[0];
+							char* _strErrCodeFromMySql = _rows->values[1];
+							// Проверить accessGranted
+							if (strcmp(_strAccessGranted, "0") == 0 || 
+								strcmp(_strAccessGranted, "1") == 0 ) {
+								// Значение accessGranted допустимое - 0 или 1
+								// Проверка _errCode
+								char* _endPtr;
+								long _errCodeFromMySql = strtol(_strErrCodeFromMySql, &_endPtr, 10);    // Конвертация в long, в endPtr попадает место где остановился
+								if (*_endPtr != '\0' || _endPtr == _strErrCodeFromMySql) {
+									// Значение не является числом или пустое
+									ESP32_MYSQL_DISPLAY1("mysqlCheckLockAccess: процедура выполнена успешно, но вернула в errCode не цифровое значение: ", _strErrCodeFromMySql);
+									_errCode = Error::INCORRECT_DATA;
+								}
+								else {
+									// Значение является числом
+									_errCode = (Error)_errCodeFromMySql;
+									if (_errCode != Error::NO_ERROR) {
+										// Если errCode не 0 принудительно установить accessGranted = false
+										accessGranted = false;
+									}
+									else {
+										accessGranted = (strcmp(_strAccessGranted, "1") == 0);
+									}
+									PRINTL2("mysqlCheckLockAccess: процедура выполнена успешно, accessGranted: ", accessGranted);
+								}
+							}
+							else {
+								PRINTL2("mysqlCheckLockAccess: процедура выполнена успешно, но вернула в accessGranted недопустимое значение: ", _strAccessGranted);
+								_errCode = Error::INCORRECT_DATA;
+							}
+
+					}
+					else {
+						PRINTL("mysqlCheckLockAccess: в ответ на запрос пришло неверное количество столбцов, либо одно или оба значения отсутствуют.");
+						_errCode = Error::INCORRECT_DATA;
+					}
+					// Дочитать полученные данные до конца чтобы данные не остались в буфере и не вышли в начале следующего запроса
+					uint32_t _dataCounter = 0;
+					while (_mysqlQueryMem.get_next_row() != NULL) {
+						// Вызывать get_next_row пока она не вернет NULL 
+						_dataCounter++;
+						if (_dataCounter > 1) {
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД!");
+						}
+					}
+				}
+				else {
+					// Данных нет
+					ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: процедура выполнена успешно, но ничего не вернула.");
+					_errCode = Error::INCORRECT_DATA;
+				}
+				// Очистить служебные OK-пакеты после CALL
+				_mysqlQueryMem.clear_ok_packet();
+			}
+			else {
+				// Ошибка при выполнении запроса
+				ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: ошибка выполнения процедуры (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
 				_errCode = Error::QUERY_ERROR;
 			}
 
