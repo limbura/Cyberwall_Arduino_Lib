@@ -262,9 +262,9 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						if (_dataCounter > 1) {
+					}
+					if (_dataCounter > 0) {
 							ESP32_MYSQL_DISPLAY("mysqlGetTime: в ответ на запрос пришло слишком много данных.");
-						}
 					}
 				}
 				else {
@@ -370,9 +370,9 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						if (_dataCounter > 2) {
-							ESP32_MYSQL_DISPLAY("mysqlReadBalanceAndName: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id!");
 						}
+					if (_dataCounter > 0) {
+						ESP32_MYSQL_DISPLAY("mysqlReadBalanceAndName: в ответ на SELECT пришло слишком много данных, проверь код процедуры, БД, уникальность card_id!");
 					}
 				}
 				else {
@@ -439,9 +439,10 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						if (_dataCounter > 1) {
-							ESP32_MYSQL_DISPLAY("mysqlTransferBalance: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id!");
 						}
+					if (_dataCounter > 0) {
+						ESP32_MYSQL_DISPLAY("mysqlTransferBalance: в ответ на запрос пришло слишком много данных, проверь код процедуры, уникальность card_id!");
+						_errCode = Error::NO_ERROR;
 					}
 				}
 				else {
@@ -533,9 +534,11 @@ class CyberwallMySQL
 					while (_mysqlQueryMem.get_next_row() != NULL) {
 						// Вызывать get_next_row пока она не вернет NULL 
 						_dataCounter++;
-						if (_dataCounter > 1) {
-							ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД!");
 						}
+					if (_dataCounter > 0) {
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockAccess: в ответ на запрос пришло слишком много данных, проверь код процедуры, БД, уникальность card_id и lock_id!");
+						_errCode = Error::INCORRECT_DATA;
+						accessGranted = false;
 					}
 				}
 				else {
