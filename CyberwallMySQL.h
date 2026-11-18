@@ -7,10 +7,14 @@
 // ОТЛАДОЧНАЯ ИНФОРМАЦИЯ //
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Детальность отладочной информации по работе с БД MySQL которая выводится в Serial
 // Эти макросы должны быть объявлены ДО ПОДКЛЮЧЕНИЯ БИБЛИОТЕКИ ESP32_MySQL иначе не будут работать
-#define 			ESP32_MYSQL_DEBUG_PORT	Serial
-#define 			_ESP32_MYSQL_LOGLEVEL_  0       				// Debug Level from 0 to 4
+
+// Терминал вывода отладочной информации
+#define 			ESP32_MYSQL_DEBUG_PORT		Serial
+// Таймаут ожидания отдельных пакетов вне выполнения SQL-запроса, например при подключении и авторизации (мс)
+#define 			ESP32_MYSQL_DATA_TIMEOUT 	3000U  // 3 секунды
+// Детальность отладочной информации по работе с БД MySQL которая выводится в Serial
+#define 			_ESP32_MYSQL_LOGLEVEL_  	0       				// Debug Level from 0 to 4
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // БИБЛИОТЕКИ //
@@ -19,6 +23,7 @@
 #include <Arduino.h>
 #include <SimpleSerialPrint.h>
 #include <ESP32_MySQL_Eres.h>					// MySQL - локальный форк т.к. в библиотеки делал правки
+#include <errno.h>								// Для проверок корректности полученных от БД данных
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // КЛАСС //
@@ -51,7 +56,7 @@ class CyberwallMySQL
 			ZERO_DENY				= 3,		// Недостаточно средств. Исполнение приведет к снижению баланса ниже нуля - операция не выполнена
 			RECEIVER_OVERFLOW		= 4,		// Переполнение INT32 в БД. Исполнение приведет к выход значения за пределы переменной - операция не выполнена
 			NOT_CONNECTED			= 5,		// Ошибка при подключении к БД
-			QUERY_ERROR				= 6,    	// Ошибка при выполнении запроса к БД (БД вернула Error в ответ на запрос, подробнее в логах при высоком уровне дебага MySQL библиотеки)
+			QUERY_ERROR				= 6,    	// Ошибка при выполнении запроса к БД (БД вернула Error в ответ на запрос либо таймаут ожидания ответа, разрыв соединения, повреждение пакетов, проблемы связи)
 			INCORRECT_DATA			= 7,		// Формат полученных от БД данных отличается от ожидаемого
 			LOCK_NOT_FOUND			= 8,		// Замок с таким lockId не найден в БД
 			ACCESS_ALREADY_GRANTED	= 9,		// Указанный пользователь уже имеет право открывать указанный замок
@@ -59,6 +64,9 @@ class CyberwallMySQL
 		};
 
 	private:
+
+		const uint32_t QUERY_TIMEOUT_FAST = 3000U;		// Таймаут на быстрые запросы к MySQL (мс)
+		const uint32_t QUERY_TIMEOUT_SLOW = 5000U;		// Таймаут на более тяжеловесные запросы к MySQL (мс)
 
 		// Объект для работы с MySQL
 		ESP32_MySQL_Connection connection;
@@ -77,28 +85,6 @@ class CyberwallMySQL
 		const uint32_t RECONNECT_INTERVAL_MS;			// Интервал между попытками, мс
 		uint32_t lastConnectAttemptMs = 0;         		// Время последней попытки
 		bool connectionAttempted = false;          		// Была ли хоть одна попытка
-
-		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-		// Служебная функция фактически повторяющая clear_ok_packet из библиотеки, потому что в библиотеке она private
-		// Нужна чтобы очистить OK_PACKET который MySQL присылает после выполнения процедур через CALL чтобы недочитанный пакет не оставался в буфере и не ломал последующие запросы
-		bool clearProcedureResult(ESP32_MySQL_Connection& connection) {
-			int _num;
-			do {
-				_num = connection.client->available();
-				if (_num > 0) {
-					if (!connection.read_packet() ||
-						connection.packet_len <= 0 ||
-						connection.packet_len > MAX_TRANSMISSION_UNIT) {
-						return false;
-					}
-					if (connection.get_packet_type() != ESP32_MYSQL_OK_PACKET) {
-						connection.parse_error_packet();
-						return false;
-					}
-				}
-			} while (_num > 0);
-			return true;
-		}
 
 	public:
 	
@@ -146,7 +132,7 @@ class CyberwallMySQL
 				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: NOT_CONNECTED: Ошибка при подключении к БД.");
 				break;
 			case Error::QUERY_ERROR:
-				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: QUERY_ERROR: Ошибка при выполнении запроса к БД (БД вернула Error в ответ на запрос, подробнее в логах при высоком уровне дебага MySQL библиотеки).");
+				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: QUERY_ERROR: Ошибка при выполнении запроса к БД (БД вернула Error в ответ на запрос либо таймаут ожидания ответа, разрыв соединения, повреждение пакетов, проблемы связи).");
 				break;
 			case Error::INCORRECT_DATA:
 				ESP32_MYSQL_DISPLAY("CyberwallMySQLError: INCORRECT_DATA: Формат полученных от БД данных отличается от ожидаемого.");
@@ -222,8 +208,9 @@ class CyberwallMySQL
 		Error getTime(uint32_t& time) {
 
 			ESP32_MySQL_Query _mysqlQueryMem(&connection);    	        	// Создать экземпляр query
-			Error _errCode = Error::NO_ERROR;   							// Инициализация возвращаемого кода ошибки функции
+			Error _errCode = Error::INCORRECT_DATA;   						// Инициализация возвращаемого кода ошибки функции
 			time = 0;                                                   	// Инициализация возвращаемого значения
+			uint64_t _time = 0;
 
 			// Составить строку запроса
 			String _request = String("SELECT UNIX_TIMESTAMP();");
@@ -231,60 +218,82 @@ class CyberwallMySQL
 			// Вывод запроса в Serial
 			ESP32_MYSQL_DISPLAY1("mysqlGetTime: отправка запроса: ",_request);
 
-			// Выполнить запрос
-			if (_mysqlQueryMem.execute(_request.c_str())) {
-				// Успешное выполнение запроса
-				// Прочитать в ответе колонки и строки
+			// Отправить запрос
+			if (_mysqlQueryMem.execute(_request.c_str(), QUERY_TIMEOUT_FAST)) {
+				// Получен заголовок ответа
+				// Прочитать в ответе колонки
 				column_names *_cols = _mysqlQueryMem.get_columns();
-				row_values *_rows = _mysqlQueryMem.get_next_row();
-				if (_rows != NULL) {
-					// Данные есть
-					char* _strTime = _rows->values[0];
-					// Проверка допустимости значения
-					if (_strTime == nullptr || _strTime[0] == '\0') {
-						// Значение пустое
-						ESP32_MYSQL_DISPLAY("mysqlGetTime: БД вернула пустое значение.");
-						_errCode = Error::INCORRECT_DATA;
-					}
-					else {
-						// Значение не пустое
-						char* _endPtr;
-						unsigned long _time = strtoul(_strTime, &_endPtr, 10);    // Конвертация в unsigned long, в endPtr попадает место где остановился
-						if (*_endPtr != '\0') {
-							// Значение не является числом
-							ESP32_MYSQL_DISPLAY1("mysqlGetTime: БД вернула значение, не являющееся числом: ",_strTime);
-							_errCode = Error::INCORRECT_DATA;
+				if (_cols != nullptr && _cols->num_fields == 1) {
+					// Пришла одна не пустая колонка
+					// Прочитать в ответе строки
+					row_values *_rows = _mysqlQueryMem.get_next_row();
+					if (_rows != nullptr && _rows->values[0] != nullptr) {
+						// Строки пришли и нулевая из них не пуста
+						// Прочитать нулевую строку
+						char* _strTime = _rows->values[0];
+						// Проверить что в нулевой строке допустимое число
+						if (_strTime[0] >= '0' && _strTime[0] <= '9') {
+							// Нулевая строка начинается с цифры
+							errno = 0;
+							char* _endPtr = nullptr;
+							uint64_t _parsed = strtoull(_strTime, &_endPtr, 10);
+							if (
+								errno == 0 &&
+								_endPtr != _strTime &&
+								*_endPtr == '\0' &&
+								_parsed <= UINT32_MAX
+							) {
+								// В нулевой строке допустимое число
+								_time = _parsed;
+								ESP32_MYSQL_DISPLAY1("mysqlGetTime: Полученное значение времени корректно: ", _time);
+								_errCode = Error::NO_ERROR;
+							}
+							else {
+								// В нулевой строке не число или его формат некорректный
+								ESP32_MYSQL_DISPLAY1("mysqlGetTime: БД вернула некорректное или не числовое значение времени: ", _strTime);
+								_errCode = Error::INCORRECT_DATA;
+							}
 						}
 						else {
-							// Значение является числом
-							time = (uint32_t)_time;
-							ESP32_MYSQL_DISPLAY1("mysqlGetTime: чтение успешно: ",time);
-							_errCode = Error::NO_ERROR;
+							// Нулевая строка начинается не с цифры
+							ESP32_MYSQL_DISPLAY1("mysqlGetTime: БД вернула не числовое значение времени: ", _strTime);
+							_errCode = Error::INCORRECT_DATA;
+						}
+						// Проверить что пришла ровно одна строка
+						if (_mysqlQueryMem.get_next_row() != nullptr) {
+							ESP32_MYSQL_DISPLAY("mysqlGetTime: получены лишние строки.");
+							_time = 0;
+							_errCode = Error::INCORRECT_DATA;
 						}
 					}
-					// Дочитать результат SELECT до конца чтобы данные не остались в буфере и не вышли в начале следующего запроса
-					uint32_t _dataCounter = 0;
-					while (_mysqlQueryMem.get_next_row() != NULL) {
-						// Вызывать get_next_row пока она не вернет NULL 
-						_dataCounter++;
-					}
-					if (_dataCounter > 0) {
-						ESP32_MYSQL_DISPLAY("mysqlGetTime: в ответ на запрос пришло слишком много данных.");
+					else {
+						// Строки не пришли либо нулевая из них ничего не содержит
+						ESP32_MYSQL_DISPLAY("mysqlGetTime: БД не вернула ни одной строки либо первое значение в строке ничего не содержит.");
+						_errCode = Error::INCORRECT_DATA;
 					}
 				}
 				else {
-					// Данных нет
-					ESP32_MYSQL_DISPLAY("mysqlGetTime: в ответе нет значения.");
+					// Колонки не пришли или пришла не одна колонка
+					ESP32_MYSQL_DISPLAY("mysqlGetTime: БД не вернула ни одной колонки либо их кол-во отличается от ожидаемой одной.");
 					_errCode = Error::INCORRECT_DATA;
+				}
+
+				// Проверка что ответ БД завершился корректно
+				if (!_mysqlQueryMem.finish()) {
+					ESP32_MYSQL_DISPLAY("mysqlGetTime: ошибка завершения ответа MySQL (_mysqlQueryMem.finish).");
+					_time = 0;
+					_errCode = Error::QUERY_ERROR;
 				}
 			}
 			else {
-				// Ошибка при выполнении запроса
-				ESP32_MYSQL_DISPLAY("mysqlGetTime: ошибка выполнения запроса SELECT (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
+				// Ошибка выполнения запроса
+				ESP32_MYSQL_DISPLAY("mysqlGetTime: ошибка запроса к БД: не удалось выполнить запрос к БД или получить корректный ответ, либо БД вернула ошибку в ответ на запрос.");
 				_errCode = Error::QUERY_ERROR;
 			}
 
+			time = _time;
 			return _errCode;
+
 		}
 
 		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
