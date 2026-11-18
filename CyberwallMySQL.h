@@ -751,81 +751,128 @@ class CyberwallMySQL
 			return _errCode;
 		}
 
+		
 		//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 		// Проверяет активна ли команда открытия у замка с указанным lockId
 		// Возвращает код выполнения запроса и openCmd=true если активна
 		Error checkLockOpenCmd(uint32_t lockId, bool& openCmd) {
 
-			ESP32_MySQL_Query _mysqlQueryMem(&connection);    	        	// Создать экземпляр query
-			Error _errCode = Error::NO_ERROR;   							// Инициализация возвращаемого кода ошибки функции
-			openCmd = false;
+			ESP32_MySQL_Query _mysqlQueryMem(&connection);             // Создать экземпляр query
+			Error _errCode = Error::INCORRECT_DATA;                    // Инициализация возвращаемого кода ошибки функции
+			openCmd = false;                                           // Инициализация возвращаемого значения
+			bool _openCmd = false;                                     // Временное значение, до успешного завершения ответа
 
 			// Составить строку запроса
 			String _request = String("SELECT ") + DB_CONFIG.COL_OPEN_CMD
-						+ " FROM " + DB_CONFIG.DB_NAME + "." + DB_CONFIG.TABLE_LOCKS 
+						+ " FROM " + DB_CONFIG.DB_NAME + "." + DB_CONFIG.TABLE_LOCKS
 						+ " WHERE " + DB_CONFIG.COL_LOCK_ID + " = " + lockId + ";";
 
 			// Вывод запроса в Serial
-			ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: отправка запроса: ",_request);
+			ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: отправка запроса: ", _request);
 
-			// Выполнить запрос
-			if (_mysqlQueryMem.execute(_request.c_str())) {
-				// Успешное выполнение запроса
-				// Прочитать в ответе колонки и строки
-				column_names *_cols = _mysqlQueryMem.get_columns();
-				row_values *_rows = _mysqlQueryMem.get_next_row();
-				if (_rows != nullptr) {
-					// Данные есть
-					char* _strOpenCmd = _rows->values[0];		// Первая колонка - open_cmd
-					// Проверка значения open_cmd
-					if (_strOpenCmd == nullptr || _strOpenCmd[0] == '\0') {
-						// Значение open_cmd пустое
-						ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: БД вернула пустое значение open_cmd.");
-						openCmd = false;
-						_errCode = Error::INCORRECT_DATA;
-					}
-					else {
-						// Значение open_cmd не пустое
-						if (
-							(strcmp(_strOpenCmd, "0") != 0) &&
-							(strcmp(_strOpenCmd, "1") != 0)
-						) {
-							// Значение open_cmd не является 0 или 1
-							ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: БД вернула значение open_cmd, отличающееся от 0 или 1: ",_strOpenCmd);
-							_errCode = Error::INCORRECT_DATA;
+			// Отправить запрос
+			if (_mysqlQueryMem.execute(_request.c_str(), QUERY_TIMEOUT_FAST)) {
+				// Получен заголовок ответа
+				// Прочитать в ответе колонки
+				column_names* _cols = _mysqlQueryMem.get_columns();
+
+				if (_cols != nullptr && _cols->num_fields == 1) {
+					// Пришла одна колонка, как и ожидалось
+					// Прочитать первую строку
+					row_values* _rows = _mysqlQueryMem.get_next_row();
+
+					if (_rows != nullptr) {
+						// Данные есть
+						char* _strOpenCmd = _rows->values[0];     // Первая колонка - open_cmd
+
+						// Проверить наличие значения open_cmd
+						if (_strOpenCmd != nullptr) {
+							// Значение open_cmd не NULL
+							if (_strOpenCmd[0] != '\0') {
+								// Значение open_cmd не пустое
+								// Проверить что значение является 0 или 1
+								if (
+									strcmp(_strOpenCmd, "0") == 0 ||
+									strcmp(_strOpenCmd, "1") == 0
+								) {
+									// Значение open_cmd допустимо - является 0 или 1
+									_openCmd = (strcmp(_strOpenCmd, "1") == 0);
+									_errCode = Error::NO_ERROR;
+									ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: получено корректное значение open_cmd: ", _openCmd);
+								}
+								else {
+									// Значение open_cmd отличается от 0 или 1
+									ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: БД вернула недопустимое значение open_cmd, отличающееся от 0 или 1: ", _strOpenCmd);
+									_errCode = Error::INCORRECT_DATA;
+								}
+							}
+							else {
+								// Значение open_cmd является пустой строкой
+								ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: БД вернула пустую строку вместо open_cmd.");
+								_errCode = Error::INCORRECT_DATA;
+							}
 						}
 						else {
-							// Значение open_cmd допустимо - является 0 или 1
-							openCmd = (strcmp(_strOpenCmd, "1") == 0);
-							_errCode = Error::NO_ERROR;
+							// Значение open_cmd отсутствует
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: БД вернула NULL вместо open_cmd.");
+							_errCode = Error::INCORRECT_DATA;
+						}
+
+						// Проверить что пришла ровно одна строка
+						if (_mysqlQueryMem.get_next_row() != nullptr) {
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: получены лишние строки, проверь уникальность lock_id!");
+							_errCode = Error::INCORRECT_DATA;
 						}
 					}
-					// Дочитать результат SELECT до конца чтобы данные не остались в буфере и не вышли в начале следующего запроса
-					uint32_t _dataCounter = 0;
-					while (_mysqlQueryMem.get_next_row() != NULL) {
-						// Вызывать get_next_row пока она не вернет NULL 
-						_dataCounter++;
-					}
-					if (_dataCounter > 0) {
-						ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: в ответ на SELECT пришло слишком много данных, проверь уникальность lock_id!");
-						_errCode = Error::INCORRECT_DATA;
-						openCmd = false;
+					else {
+						// Первая строка отсутствует либо произошла ошибка чтения
+						if (_mysqlQueryMem.has_error()) {
+							// Ошибка чтения строки ответа
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: ошибка чтения строки ответа MySQL.");
+							_errCode = Error::QUERY_ERROR;
+						}
+						else {
+							// SELECT корректно завершился без строк
+							ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: замок с указанным lockId не найден в БД.");
+							_errCode = Error::LOCK_NOT_FOUND;
+						}
 					}
 				}
 				else {
-					// Данных нет
-					ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: в ответе нет значения / SELECT не нашел ни одной строки.");
-					_errCode = Error::LOCK_NOT_FOUND;
+					// Колонки не пришли или их количество отличается от ожидаемого
+					if (_mysqlQueryMem.has_error()) {
+						// Ошибка чтения колонок
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: ошибка чтения колонок ответа MySQL.");
+						_errCode = Error::QUERY_ERROR;
+					}
+					else {
+						// Структура ответа отличается от ожидаемой
+						ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: БД вернула неверное количество колонок, ожидалась одна.");
+						_errCode = Error::INCORRECT_DATA;
+					}
+				}
+
+				// Проверка что ответ БД завершился корректно
+				if (!_mysqlQueryMem.finish()) {
+					ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: ошибка завершения ответа MySQL (_mysqlQueryMem.finish).");
+					_errCode = Error::QUERY_ERROR;
 				}
 			}
 			else {
-				// Ошибка при выполнении запроса
-				ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: ошибка выполнения запроса SELECT (ошибка _mysqlQueryMem.execute), код ош. см. debug сообщения ESP32_MySQL.");
+				// Ошибка выполнения запроса
+				ESP32_MYSQL_DISPLAY("mysqlCheckLockOpenCmd: ошибка запроса к БД: не удалось выполнить запрос к БД или получить корректный ответ, либо БД вернула ошибку в ответ на запрос.");
 				_errCode = Error::QUERY_ERROR;
+			}
+
+			// Передать команду открытия только после успешного завершения всего запроса
+			if (_errCode == Error::NO_ERROR) {
+				openCmd = _openCmd;
+				ESP32_MYSQL_DISPLAY1("mysqlCheckLockOpenCmd: чтение успешно, openCmd: ", openCmd);
 			}
 
 			return _errCode;
 		}
+
 
 };
 
